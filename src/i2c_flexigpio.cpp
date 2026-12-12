@@ -1,6 +1,7 @@
 
 #include "i2c_flexigpio.h"
 #include "hardware/watchdog.h"
+#include "hardware/sync.h"
 
 /**
  * Example program for basic use of pico as an I2C peripheral (previously known as I2C slave)
@@ -62,15 +63,24 @@ const uint32_t comm_pin_mask =
 
 static uint32_t old_inputs, new_inputs, changed;
 
+// Bytes from the host are collected here and only copied to the output packet when the write is complete,
+// so a partly received packet (or the bootloader escape sequence) never reaches the outputs.
+static uint8_t rx_buf[sizeof(output_packet_t)];
+static volatile bool escape_requested = false;
+
 // Our handler is called from the I2C ISR, so it must complete quickly. Blocking calls /
 // printing to stdio may interfere with interrupt handling.
 static void i2c_slave_handler(i2c_inst_t *i2c, i2c_slave_event_t event) {
 
     switch (event) {
     case I2C_SLAVE_RECEIVE: // master has written some data - goes to the output packet
-            output_context.mem[output_context.mem_address] = i2c_read_byte(i2c);
+        {
+            uint8_t data = i2c_read_byte(i2c);
+            if (output_context.mem_address < sizeof(rx_buf))
+                rx_buf[output_context.mem_address] = data;
             output_context.mem_address++;
             mem_address_written++;
+        }
         break;
     case I2C_SLAVE_REQUEST: // master is requesting data - comes from the input packet
           // load from memory
@@ -78,6 +88,14 @@ static void i2c_slave_handler(i2c_inst_t *i2c, i2c_slave_event_t event) {
           input_context.mem_address++;
         break;
     case I2C_SLAVE_FINISH: // master has signalled Stop / Restart
+            // Accept outputs only (4 bytes) or outputs and masks (8 bytes), other writes are ignored.
+            if (mem_address_written == sizeof(outputpacket.value) || mem_address_written == sizeof(output_packet_t)) {
+                static const uint8_t escape[sizeof(output_packet_t)] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+                if (mem_address_written == sizeof(output_packet_t) && !memcmp(rx_buf, escape, sizeof(escape)))
+                    escape_requested = true;
+                else
+                    memcpy(output_context.mem, rx_buf, mem_address_written);
+            }
             mem_address_written = 0;
             input_context.mem_address = 0;
             output_context.mem_address = 0;
@@ -102,23 +120,28 @@ static void setup_slave() {
 }
 
 void i2c_task (void){
-    // Watchdog escape: host writes 8 bytes of 0xFF to trigger reboot into bootloader
-    if (outputpacket.value == 0xFFFFFFFF &&
-        outputpacket.mcu_irq_mask == 0xFFFF &&
-        outputpacket.probe_irq_mask == 0xFFFF) {
+    // Watchdog escape: host writes 8 bytes of 0xFF to trigger reboot into bootloader.
+    // Switch all outputs off first, the escape bytes are never applied to the outputs.
+    if (escape_requested) {
+        gpio_put_all(gpio_get_all() & comm_pin_mask);
         watchdog_hw->scratch[0] = 1;
         watchdog_reboot(0, 0, 10);
         for (;;) __asm__ volatile("wfi");
     }
 
+    // Take a consistent copy of the last complete packet from the host
+    uint32_t irq_status = save_and_disable_interrupts();
+    output_packet_t packet = outputpacket;
+    restore_interrupts(irq_status);
+
     // Get current state of pins
     uint32_t comm_pin_values = gpio_get_all() & comm_pin_mask;
     // Apply new values with mask and preserve existing pin states    
-    gpio_put_all((outputpacket.value & ~comm_pin_mask) |comm_pin_values);
+    gpio_put_all((packet.value & ~comm_pin_mask) |comm_pin_values);
 
     // Mask data resides in packet from host
-    inputpacket.probe_irq_mask = outputpacket.probe_irq_mask;
-    inputpacket.mcu_irq_mask = outputpacket.mcu_irq_mask & ~inputpacket.probe_irq_mask; //remove probe_pins from mcu_irq_mask
+    inputpacket.probe_irq_mask = packet.probe_irq_mask;
+    inputpacket.mcu_irq_mask = packet.mcu_irq_mask & ~inputpacket.probe_irq_mask; //remove probe_pins from mcu_irq_mask
 
     // Read the pin values (inputs and outputs)
     uint32_t getval = gpio_get_all();
